@@ -6,7 +6,7 @@
 # most functionality is located in the lib/ scripts
 set -eu
 
-BPM_PROGVER=0.11
+BPM_PROGVER=0.12
 
 # the absolute path to bpm, this is needed so bpm can re-exec itself
 # in the sandbox and into root if needed
@@ -30,7 +30,7 @@ esac
 }
 
 # essential library loading happens here instead of lazily
-for lib in core.sh template.sh db.sh fetch.sh ; do
+for lib in core.sh template.sh db.sh fetch.sh sign.sh ; do
     . "${BPM_LIBDIR}/${lib}"
 done
 unset lib
@@ -78,6 +78,11 @@ usage: bpm <command> [argument ...]
   log        [pkg]    list build logs, or show one
   clean [all]         remove build trees and staged destdirs, "all" also
                       removes the build root base
+  sign keygen prefix  create a password protected ML-DSA-87 + P-521 key pair
+                      as <prefix>.{mldsa,p521}.{key,pub}
+  sign manifest [dir] write <dir>/.bpm/manifest, the blake3 of every file
+  sign key [dir]      sign <dir>/.bpm/manifest with both parts of <key>
+  sign check [dir...] verify signed repositories, every trusted one by default
   [h]elp, [v]ersion
 
 config: $BPM_CONF
@@ -446,23 +451,47 @@ cmd_pull() {
 }
 
 cmd__pull() {
-    while read -r name url branch; do
+    rejected=
+    while read -r name url branch trust; do
         case $name in ''|\#*) continue;; esac
         case $url in /*) continue ;; esac
+        [ "$branch" = - ] && branch=
 
         dir=${BPM_REPODIR}/${name}
+        old= since=
         if [ -d "${dir}/.git" ]; then
             msg "pulling $name"
             # checkout chowned to a user as a workaround for unpriv'd
             # pulls would be dubious ownership otherwise
+            old=$(git -c safe.directory="$dir" -C "$dir" rev-parse HEAD)
+            since=$(manifest_date "$dir")
             git -c safe.directory="$dir" -C "$dir" pull -q --ff-only
         else
             msg "cloning $name from $url"
             mkdir -p "${dir%/*}"
             git clone -q ${branch:+--branch "$branch"} "$url" "$dir"
         fi
+
+        [ "$trust" = untrusted ] && continue
+
+        # nothing has read a template yet so a checkout that doesnt verify is restored
+        if ( repo_verify "$dir" "${since:-0}"
+             sub "${name}: signed by $verified_key $(( ($(date +%s) - verified_date) / 86400 )) day(s) ago" ); then
+            continue
+        fi
+
+        rejected="$rejected $name"
+        if [ -n "$old" ]; then
+            git -c safe.directory="$dir" -C "$dir" reset -q --hard "$old"
+            warn "${name}: rejected, the previous checkout was kept"
+        else
+            rm -rf "${dir:?}"
+            warn "${name}: rejected, the new clone was removed"
+        fi
     done < "$BPM_REPOCONF"
-    unset name url branch dir
+
+    [ -z "$rejected" ] || die "failed verification:${rejected}"
+    unset name url branch trust dir old since rejected
 }
 
 cmd_update() {
@@ -473,6 +502,7 @@ cmd_update() {
     yes_arg=; [ "$opt_y" = 1 ] && yes_arg=-y
     [ $# -eq 0 ] || die "update takes no package arguments (look at 'bpm help')"
     cmd_pull
+    repos_verify
 
     installed=$(pkg_all)
     # shellcheck disable=SC2086
@@ -885,6 +915,12 @@ cmd=$1; shift
 # stage execs into chroot and would leave it behind
 case $cmd in __*) ;; *) run_dir ;; esac
 
+# signed repos are verified before any templates get read out of them at all
+# update does this too after pulling
+case $cmd in
+    b|build|i|install|s|search|q|query|c|checksum|d|download) repos_verify ;;
+esac
+
 case $cmd in
     b|build) cmd_build "$@" ;;
     i|install) cmd_install "$@" ;;
@@ -905,6 +941,7 @@ case $cmd in
     verify) cmd_verify "$@" ;;
     log) cmd_log "$@" ;;
     clean) cmd_clean "$@" ;;
+    sign) cmd_sign "$@" ;;
     v|version|--version) printf 'bpm %s\n' "$BPM_PROGVER" ;;
     h|help|--help) usage 0 ;;
     __base|__stage|__build|__install|__remove|__pin|__unpin|__swap|__restore|__pull)

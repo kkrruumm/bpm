@@ -231,6 +231,8 @@ config_load() {
     : "${BPM_REPOCONF:=/etc/bpm/repos.conf}"
     : "${BPM_USECONF:=/etc/bpm/package.use}"
     : "${BPM_HOOKDIR:=/etc/bpm/hooks}"
+    : "${BPM_KEYDIR:=/etc/bpm/keys}"
+    : "${BPM_REPO_MAXAGE:=14}"
     : "${BPM_LOGDIR:=$BPM_CACHE/logs}"
     : "${BPM_CHO:=var/db/bpm/choices}"
     : "${BPM_JOBS:=$(cpu_count)}"
@@ -266,6 +268,10 @@ config_load() {
         ''|0|*[!0-9]*) die "BPM_FETCH_JOBS must be 1 or more, got '$BPM_FETCH_JOBS'" ;;
     esac
 
+    case $BPM_REPO_MAXAGE in
+        ''|*[!0-9]*) die "BPM_REPO_MAXAGE must be a number of days or 0, got '$BPM_REPO_MAXAGE'" ;;
+    esac
+
     BPM_ROOT=${BPM_ROOT%/}
     BPM_BUILDROOT=${BPM_BUILDROOT%/}
     BPM_DB=$BPM_ROOT/var/db/bpm/installed
@@ -280,6 +286,7 @@ config_load() {
 
     export BPM_ROOT BPM_CACHE BPM_REPOS BPM_REPODIR BPM_REPOCONF BPM_USECONF \
        BPM_HOOKDIR BPM_CHO BPM_JOBS BPM_USE BPM_SANDBOX BPM_STRIP BPM_CHECK \
+       BPM_KEYDIR BPM_REPO_MAXAGE \
        BPM_KEEP BPM_AUTOREMOVE BPM_COMPRESS BPM_FORCE BPM_CONF BPM_LIBDIR \
        BPM_DB BPM_LOGDIR BPM_VERBOSE BPM_FETCH_JOBS BPM_BUILDROOT BPM_BASEPKGS \
        BPM_BROOT_OVERLAY BPM_BROOT_KEEP BPM_BROOT_PATH BPM_ENV_KEEP \
@@ -316,7 +323,8 @@ as_root() {
     sub "escalating to root with $BPM_SU"
     set -- env "BPM_ROOT=$BPM_ROOT" "BPM_CACHE=$BPM_CACHE" "BPM_CONF=$BPM_CONF" \
             "BPM_LIBDIR=$BPM_LIBDIR" "BPM_COMPRESS=$BPM_COMPRESS" \
-            "BPM_REPODIR=$BPM_REPODIR" "BPM_REPOCONF=$BPM_REPOCONF" "$@"
+            "BPM_REPODIR=$BPM_REPODIR" "BPM_REPOCONF=$BPM_REPOCONF" \
+            "BPM_KEYDIR=$BPM_KEYDIR" "BPM_REPO_MAXAGE=$BPM_REPO_MAXAGE" "$@"
 
     case $BPM_SU in
         su) su root -c "$(shell_quote "$@")" ;;
@@ -356,8 +364,9 @@ builder_dirs_check() {
 # repository stuff
 #
 # configured in repos.conf, one per line, highest prio first:
-#   name url [branch]           cloned into $BPM_REPODIR/name
-#   name /absolute/local/path   used in place
+#   name url [branch|-] [untrusted]    cloned into $BPM_REPODIR/name
+#   name /absolute/local/path [- untrusted]   used in place
+# anything not marked untrusted has to be signed, look at sign.sh
 repo_list() {
     [ -r "$BPM_REPOCONF" ] || return 0
     awk -v dir="$BPM_REPODIR" '
