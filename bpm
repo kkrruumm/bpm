@@ -4,6 +4,8 @@
 #
 # this toplevel "bpm" script is an orchestrator,
 # most functionality is located in the lib/ scripts
+# admittedly, this shit has gotten WAY larger than i had
+# originally wanted
 set -eu
 
 BPM_PROGVER=0.12
@@ -36,10 +38,7 @@ done
 unset lib
 
 config_load
-
-trap 'interrupted 130' INT
-trap 'interrupted 143' TERM
-trap 'interrupted 129' HUP
+on_signal
 
 usage() {
     cat >&2 <<EOF
@@ -451,7 +450,7 @@ cmd_pull() {
 }
 
 cmd__pull() {
-    rejected=
+    failed=
     while read -r name url branch trust; do
         case $name in ''|\#*) continue;; esac
         case $url in /*) continue ;; esac
@@ -461,37 +460,48 @@ cmd__pull() {
         old= since=
         if [ -d "${dir}/.git" ]; then
             msg "pulling $name"
+            # a clone with local modifications wont verify, dont fuck with it,
+            # user should handle this themselves
+            if [ "$trust" != untrusted ] && repo_local "$dir"; then
+                err "${name}: not pulled, the checkout has local changes"
+                repo_git "$dir" status --short --untracked-files=all --ignored | head -n 10 |
+                    while IFS= read -r line; do sub "$line"; done
+                local_hint "$dir"
+                failed="$failed $name"
+                continue
+            fi
             # checkout chowned to a user as a workaround for unpriv'd
             # pulls would be dubious ownership otherwise
-            old=$(git -c safe.directory="$dir" -C "$dir" rev-parse HEAD)
+            old=$(repo_git "$dir" rev-parse HEAD)
             since=$(manifest_date "$dir")
-            git -c safe.directory="$dir" -C "$dir" pull -q --ff-only
+            repo_git "$dir" pull -q --ff-only || { warn "${name}: git pull failed"; failed="$failed $name"; continue; }
         else
             msg "cloning $name from $url"
             mkdir -p "${dir%/*}"
-            git clone -q ${branch:+--branch "$branch"} "$url" "$dir"
+            git clone -q ${branch:+--branch "$branch"} "$url" "$dir" ||
+                { warn "${name}: git clone failed"; failed="$failed $name"; continue; }
         fi
 
         [ "$trust" = untrusted ] && continue
 
         # nothing has read a template yet so a checkout that doesnt verify is restored
         if ( repo_verify "$dir" "${since:-0}"
-             sub "${name}: signed by $verified_key $(( ($(date +%s) - verified_date) / 86400 )) day(s) ago" ); then
+             sub "${name}: signed by $verified_key $verified_age day(s) ago" ); then
             continue
         fi
 
-        rejected="$rejected $name"
+        failed="$failed $name"
         if [ -n "$old" ]; then
-            git -c safe.directory="$dir" -C "$dir" reset -q --hard "$old"
-            warn "${name}: rejected, the previous checkout was kept"
+            repo_git "$dir" reset -q --hard "$old"
+            warn "${name}: update rejected, kept the previous checkout"
         else
             rm -rf "${dir:?}"
-            warn "${name}: rejected, the new clone was removed"
+            warn "${name}: new clone rejected and removed"
         fi
     done < "$BPM_REPOCONF"
 
-    [ -z "$rejected" ] || die "failed verification:${rejected}"
-    unset name url branch trust dir old since rejected
+    [ -z "$failed" ] || die "not updated:${failed}"
+    unset name url branch trust dir old since failed line
 }
 
 cmd_update() {

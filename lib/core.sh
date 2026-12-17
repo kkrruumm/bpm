@@ -13,7 +13,13 @@ tab=$(printf '\t')
 msg() { printf "${c_ok}=>${c_off} %s\n" "$*" >&2; }
 sub() { printf "${c_info}   ->${c_off} %s\n" "$*" >&2; }
 warn() { printf "${c_warn}=> warning:${c_off} %s\n" "$*" >&2; }
-die() { printf "${c_err}=> error:${c_off} %s\n" "$*" >&2; exit 1; }
+# err/die "<message [hint...] - each hint gets its own line underneath the err
+err() {
+    printf "${c_err}=> error:${c_off} %s\n" "$1" >&2; shift
+    for err_hint; do [ -z "$err_hint" ] || sub "$err_hint"; done
+    unset err_hint
+}
+die() { err "$@"; exit 1; }
 
 # guys please stop using which
 have() { command -v "$1" >/dev/null 2>&1; }
@@ -79,6 +85,14 @@ opts() {
 # anything long runs int he background and is waited on, which
 # a trap actually can interrupt (this is annoying)
 spinner_pid= killable_pid= fetch_jobs=
+
+# on_signal [cmd; ] - traps with <cmd> run first
+# shellcheck disable=SC2064
+on_signal() {
+    trap "${1:-}interrupted 130" INT
+    trap "${1:-}interrupted 143" TERM
+    trap "${1:-}interrupted 129" HUP
+}
 
 interrupted() {
     trap - INT TERM HUP
@@ -408,6 +422,7 @@ untar() (
 
 # blake3
 hash_have() { have b3sum || have rhash; }
+hash_need() { hash_have || die "no blake3 implementation found (install b3sum or rhash)"; }
 
 blake3() {
     if have b3sum; then

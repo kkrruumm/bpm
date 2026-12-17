@@ -374,7 +374,7 @@ pkg_verify() {
         unset name files_list work
         return 0
     }
-    hash_have || die "no blake3 implementation found (install b3sum or rhash)"
+    hash_need
 
     while IFS='|' read -r type value path; do
         shown=$path

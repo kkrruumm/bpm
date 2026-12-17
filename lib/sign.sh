@@ -1,7 +1,7 @@
 # bpm repo signatures
 # so this is a bit overkill, but:
 #
-# a signed repo will have three things at least,
+# a signed repo will have three things,
 #   .bpm/manifest           # the b3sum of every file in the repo
 #   .bpm/manifest.mldsa     # ML-DSA-87 signature via mldsa-cli
 #   .bpm/manifest.p521      # ECDSA P521 via libressl/openssl
@@ -29,8 +29,14 @@ key_kdf='-aes-256-cbc -pbkdf2 -iter 1000000 -md sha512'
 trust_tools() {
     have openssl || die "openssl not found, it's needed for repository signatures"
     have mldsa-cli || die "mldsa-cli not found, it's needed for repository signatures"
-    hash_have || die "no blake3 implementation found (install b3sum or rhash)"
+    hash_need
 }
+
+# key_files <prefix> - four files for a keypair
+key_files() { printf '%s\n' "${1}.mldsa.key" "${1}.mldsa.pub" "${1}.p521.key" "${1}.p521.pub"; }
+
+# repo_git <dir> <git args> - its possible clones can be owned by another user
+repo_git() { rg_dir=$1; shift; git -c safe.directory="$rg_dir" -C "$rg_dir" "$@"; }
 
 # repo_untrusted <dir> - repos.conf says not to check <dir>
 #   <name> <url|path> <branch|-> untrusted
@@ -42,25 +48,46 @@ repo_untrusted() {
         END { exit !found }' "$BPM_REPOCONF"
 }
 
-# manifest_date <dir> - when the current manifest was created, returns nothing if there isnt one
+
+# repo_local <dir> - <dir> is a bpm clone with edits, additional files, commits of its own
+# tldr it's been fucked with
+repo_local() {
+    case $1 in "$BPM_REPODIR"/*) ;; *) return 1 ;; esac
+    [ -d "$1/.git" ] && have git || return 1
+    [ -n "$(repo_git "$1" status --porcelain --untracked-files=all --ignored 2> /dev/null | head -n1)" ] ||
+        [ "$(repo_git "$1" rev-list --count '@{u}..HEAD' 2> /dev/null || echo 0)" != 0 ]
+}
+
+# local_hint <dir> - read the function
+local_hint() {
+    sub "signed repositories can't be edited in place, put your own templates in one marked untrusted in $BPM_REPOCONF"
+    sub "discard the changes with: cd $1 && git reset --hard @{u} && git clean -fdx"
+}
+
+# repo_fail <dir> [error [hint...]] - die and tell the user the repo has been fucked with locally
+repo_fail() {
+    rf_dir=$1; shift
+    [ $# -eq 0 ] || err "$@"
+    repo_local "$rf_dir" && { sub "the checkout has local changes, which is likely why (git -C $rf_dir status)"; local_hint "$rf_dir"; }
+    exit 1
+}
+
+# manifest_date <dir> - when the current manifest was created, nothing if there isn't one
 manifest_date() { sed -n '2s/^date \([0-9][0-9]*\)$/\1/p' "${1}/.bpm/manifest" 2>/dev/null || :; }
 
 # manifest_body <dir> - every file in <dir> as manifest lines
 manifest_body() (
     cd "$1" || exit 1
-    run_dir
-    newline='
+    nl='
 '
-    odd=$(find . -path ./.git -prune -o \( -name "*$tab*" -o -name "*$newline*" \) -print | head -n1)
-    [ -z "$odd" ] || die "${1}: a path contains a tab or a newline: $odd"
-    odd=$(find . -path ./.git -prune -o ! -type d ! -type f -print | head -n1)
-    [ -z "$odd" ] || die "${1}: symlinks and special files can't be signed: $odd"
+    bad=$(find . -path ./.git -prune -o \( -name "*$tab*" -o -name "*$nl*" -o ! -type d ! -type f \) -print | head -n1)
+    [ -z "$bad" ] || die "${1}: ${bad#./}: symlinks, special files and names with a tab or newline can't be signed"
 
     find . -path ./.git -prune -o -type f -print |
         grep -vxF -e ./.bpm/manifest -e ./.bpm/manifest.mldsa -e ./.bpm/manifest.p521 |
         LC_ALL=C sort > "${BPM_RUN}/m.files"
-    find . -path ./.git -prune -o -type f -perm -u+x -print > "$BPM_RUN/m.exec"
     [ -s "${BPM_RUN}/m.files" ] || exit 0
+    find . -path ./.git -prune -o -type f -perm -u+x -print > "${BPM_RUN}/m.exec"
 
     blake3_list < "${BPM_RUN}/m.files" > "${BPM_RUN}/m.sums"
     [ "$(wc -l < "${BPM_RUN}/m.sums")" = "$(wc -l < "${BPM_RUN}/m.files")" ] ||
@@ -72,57 +99,71 @@ manifest_body() (
         "${BPM_RUN}/m.exec" "${BPM_RUN}/m.sums" "${BPM_RUN}/m.files"
 )
 
-# sig_check <key> <manifest> <p521 sig> <mldsa sig> - both parts of <key> signed it
-sig_check() {
-    [ -f "${1}.p521.pub" ] && [ -f "${1}.mldsa.pub" ] && [ -f "$3" ] && [ -f "$4" ] &&
-    openssl dgst -sha512 -verify "$1.p521.pub" -signature "$3" "$2" > /dev/null 2>&1 &&
-    mldsa-cli verify "${1}.mldsa.pub" "$2" "$4" 2> /dev/null
+# manifest_diff <want> <have> - mismatches, "<how>: <path>" per line
+manifest_diff() {
+    awk 'function path(l) { sub(/^[^ ]* [^ ]* /, "", l); return l }
+         FILENAME == ARGV[1] { p = path($0); sum[p] = $1; mode[p] = $2; next }
+         { p = path($0)
+           if (!(p in sum)) print "not in the manifest: " p
+           else if (sum[p] != $1) print "modified: " p
+           else if (mode[p] != $2) print (($2 == "x") ? "now executable: " : "no longer executable: ") p
+           delete sum[p] }
+         END { for (p in sum) print "missing: " p }' "$1" "$2" | LC_ALL=C sort
 }
 
-# repo_verify <dir> [oldest accepted date] - dies unless <dir> is signed by
-# trusted keys, recently enough, and matches the manifest exactly
+# sig_check <key> <manifest> <p521 sig> <mldsa sig> - both parts of <key> signed it
+sig_check() {
+    openssl dgst -sha512 -verify "${1}.p521.pub" -signature "$3" "$2" > /dev/null 2>&1 &&
+        mldsa-cli verify "${1}.mldsa.pub" "$2" "$4" 2> /dev/null
+}
+
+# repo_verify <dir> [oldest accepted date] - this will die unless <dir> is signed by a trusted key
+# (pubs in BPM_KEYDIR) recently enough and also matches the manifest, this sets verified_keys and
+# verified_age for the caller
 repo_verify() {
     v_dir=$1 v_man=$1/.bpm/manifest
-    [ -f "$v_man" ] || die "$v_dir is not signed (no .bpm/manifest)
-    if that's expected, mark it untrusted in $BPM_REPOCONF"
+    [ -f "$v_man" ] || repo_fail "$v_dir" "${v_dir}: not signed, there is no .bpm/manifest" \
+        "if that's expected, mark it untrusted in $BPM_REPOCONF"
+    for v_sig in p521 mldsa; do
+        [ -f "${v_man}.${v_sig}" ] || repo_fail "$v_dir" "${v_dir}: .bpm/manifest.${v_sig} is missing, the manifest isn't fully signed"
+    done
     trust_tools
 
     # nothing in the manifest is trusted unless *both* sigs are solid
-    verified_key=
+    v_keys='' verified_key=''
     for v_key in "$BPM_KEYDIR"/*.p521.pub; do
         v_key=${v_key%.p521.pub}
+        [ -f "${v_key}.mldsa.pub" ] || continue
+        v_keys="$v_keys ${v_key##*/}"
         sig_check "$v_key" "$v_man" "${v_man}.p521" "${v_man}.mldsa" && { verified_key=${v_key##*/}; break; }
     done
-    [ -n "$verified_key" ] || die "${v_dir}: the manifest isn't signed by any key in $BPM_KEYDIR"
+    [ -n "$v_keys" ] || die "no trusted keys in $BPM_KEYDIR" "a key is a pair of files, <name>.p521.pub and <name>.mldsa.pub"
+    [ -n "$verified_key" ] || repo_fail "$v_dir" "${v_dir}: the manifest's signatures don't match any trusted key (tried:${v_keys})" \
+        "it was changed after it was signed, or whoever signed it isn't in $BPM_KEYDIR"
 
     { read -r v_magic v_ver; read -r v_word verified_date; } < "$v_man" || :
     [ "${v_magic:-} ${v_ver:-} ${v_word:-}" = "bpm-manifest 1 date" ] || die "${v_dir}: unknown manifest format"
     case $verified_date in ''|*[!0-9]*) die "${v_dir}: manifest has a bad date" ;; esac
+    [ "$verified_date" -ge "${2:-0}" ] || die "${v_dir}: the new manifest is older than the one it would replace, refusing it"
 
-    [ "$verified_date" -ge "${2:-0}" ] || die "$v_dir: the new manifest is older than the one it would replace, refusing it"
-
-    v_age=$(( $(date +%s) - verified_date ))
-    [ "$BPM_REPO_MAXAGE" = 0 ] || [ "$v_age" -le $((BPM_REPO_MAXAGE * 86400)) ] ||
-        die "${v_dir}: last signed $((v_age / 86400)) days ago, past BPM_REPO_MAXAGE (${BPM_REPO_MAXAGE}), no longer trusted
-    wait for a new signature, or raise BPM_REPO_MAXAGE in ${BPM_CONF}"
+    verified_age=$(( ($(date +%s) - verified_date) / 86400 ))
+    [ "$BPM_REPO_MAXAGE" = 0 ] || [ "$verified_age" -le "$BPM_REPO_MAXAGE" ] ||
+        die "${v_dir}: last signed ${verified_age} days ago, past BPM_REPO_MAXAGE (${BPM_REPO_MAXAGE}), no longer trusted" \
+            "wait for a new signature, or raise BPM_REPO_MAXAGE in ${BPM_CONF}"
 
     run_dir
     manifest_body "$v_dir" > "${BPM_RUN}/v.have" || die "${v_dir}: could not hash the repository"
     tail -n +3 "$v_man" > "${BPM_RUN}/v.want"
     cmp -s "${BPM_RUN}/v.want" "${BPM_RUN}/v.have" || {
-        awk 'function path(l) { sub(/^[^ ]* [^ ]* /, "", l); return l }
-             FILENAME == ARGV[1] { want[path($0)] = $0; next }
-             { p = path($0)
-               if (!(p in want)) print "unexpected " p
-               else if (want[p] != $0) print "changed " p
-               delete want[p] }
-             END { for (p in want) print "missing " p }' "${BPM_RUN}/v.want" "${BPM_RUN}/v.have" |
-            LC_ALL=C sort > "${BPM_RUN}/v.diff"
+        manifest_diff "${BPM_RUN}/v.want" "${BPM_RUN}/v.have" > "${BPM_RUN}/v.diff"
+        v_count=$(wc -l < "${BPM_RUN}/v.diff")
+        err "${v_dir}: ${v_count} file(s) differ from the signed manifest"
         head -n 20 "${BPM_RUN}/v.diff" | while IFS= read -r v_line; do sub "$v_line"; done
-        die "${v_dir}: $(wc -l < "$BPM_RUN/v.diff") file(s) don't match the signed manifest"
+        [ "$v_count" -le 20 ] || sub "...and $((v_count - 20)) more"
+        repo_fail "$v_dir"
     }
 
-    unset v_dir v_man v_key v_magic v_ver v_word v_age v_line
+    unset v_dir v_man v_sig v_key v_keys v_magic v_ver v_word v_count v_line
 }
 
 repos_verify() {
@@ -142,18 +183,15 @@ key_pass() {
     # will exit the shell
     true 2> /dev/null < /dev/tty || die "a key password has to be typed on a terminal"
     key_tty=$(stty -g < /dev/tty)
-    trap 'stty "$key_tty" < /dev/tty; interrupted 130' INT
-    trap 'stty "$key_tty" < /dev/tty; interrupted 143' TERM
-    trap 'stty "$key_tty" < /dev/tty; interrupted 129' HUP
+    # shellcheck disable=SC2016
+    on_signal 'stty "$key_tty" < /dev/tty; '
     # disable echo before the prompt so nothing typed early gets echoed
     stty -echo < /dev/tty
     printf '%s: ' "$1" > /dev/tty
     IFS= read -r key_pw < /dev/tty || key_pw=
     stty "$key_tty" < /dev/tty
     printf '\n' > /dev/tty
-    trap 'interrupted 130' INT
-    trap 'interrupted 143' TERM
-    trap 'interrupted 129' HUP
+    on_signal
     unset key_tty
 }
 
@@ -193,7 +231,7 @@ cmd_sign() {
 sign_keygen() {
     [ $# -eq 1 ] || die "usage: bpm sign keygen <prefix>"
     trust_tools
-    for k_file in "${1}.mldsa.key" "${1}.mldsa.pub" "${1}.p521.key" "${1}.p521.pub"; do
+    for k_file in $(key_files "$1"); do
         [ ! -e "$k_file" ] || die "${k_file} already exists, refusing to overwrite it"
     done
 
@@ -216,7 +254,8 @@ sign_keygen() {
       mldsa-cli keygen < /dev/null | key_seal "${1}.mldsa.key" &&
       key_open "${1}.mldsa.key" 2> /dev/null | mldsa-cli pubkey > "${1}.mldsa.pub"
     } || {
-        rm -f "${1}.mldsa.key" "${1}.mldsa.pub" "${1}.p521.key" "${1}.p521.pub"
+        # shellcheck disable=SC2046
+        rm -f $(key_files "$1")
         die "key generation failed"
     }
     umask "$k_umask"
@@ -230,7 +269,7 @@ sign_keygen() {
 sign_manifest() {
     m_dir=${1:-.}
     [ -d "$m_dir" ] || die "no such directory: $m_dir"
-    hash_have || die "no blake3 implementation found (install b3sum or rhash)"
+    hash_need
 
     # a manifest of anything git doesn't have will never verify on a clone
     [ -e "$m_dir/.git" ] && have git && {
@@ -254,7 +293,7 @@ sign_with() {
     [ $# -ge 1 ] && [ $# -le 2 ] || die "usage: bpm sign <key> [dir]"
     s_key=$1 s_man=${2:-.}/.bpm/manifest
     [ -f "$s_man" ] || die "no manifest at $s_man, make one with: bpm sign manifest ${2:-.}"
-    for s_file in "${s_key}.mldsa.key" "${s_key}.mldsa.pub" "${s_key}.p521.key" "${s_key}.p521.pub"; do
+    for s_file in $(key_files "$s_key"); do
         [ -f "$s_file" ] || die "$s_file not found"
     done
     trust_tools
@@ -265,7 +304,7 @@ sign_with() {
     key_open "${s_key}.mldsa.key" 2> /dev/null | mldsa-cli sign "$s_man" > "${BPM_RUN}/sig.mldsa" 2> /dev/null || :
     unset key_pw
 
-    # a wrong password can decrypt into a perfectly good key, just not this one
+    # gotta make sure the password decrypted into the correct key
     sig_check "$s_key" "$s_man" "${BPM_RUN}/sig.p521" "${BPM_RUN}/sig.mldsa" ||
         die "signing failed, wrong password?"
 
@@ -287,13 +326,12 @@ sign_check() {
                 set -- "$@" "$repo"
             fi
         done
-        unset repo
         [ $# -gt 0 ] || { msg "no signed repositories to check"; return 0; }
     }
 
     for repo; do
         repo_verify "$repo"
-        msg "${repo}: ok, signed by $verified_key $(( ($(date +%s) - verified_date) / 86400 )) day(s) ago"
+        msg "${repo}: ok, signed by $verified_key $verified_age day(s) ago"
     done
     unset repo
 }
