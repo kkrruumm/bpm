@@ -298,8 +298,9 @@ build_run() {
     build_env
     style_load
 
-    rm -rf "$build_dir" "$dest_dir"
+    # these are mounts in a buildroot so only shit that's in them can be removed
     mkdir -p "$build_dir" "$dest_dir"
+    find "$build_dir" "$dest_dir" -mindepth 1 -maxdepth 1 -exec rm -rf {} +
 
     # private /tmp keeps the build system droppings off of the host
     # unless the cache itself is there

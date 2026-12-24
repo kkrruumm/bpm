@@ -20,6 +20,9 @@ fetch_url() {
     case $1 in
         file://*) cp -f "${1#file://}" "${2}.part" ;;
         *) have curl || die "curl not found"
+            # these files need to be created because its landlock policy
+            # lets it write to files its given but only if they already exist
+            : > "${2}.part"
             killable curl -fsSL --retry 4 --retry-delay 10 -o "${2}.part" "$1" ||
                 die "download failed: $1" ;;
     esac

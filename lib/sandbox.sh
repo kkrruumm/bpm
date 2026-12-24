@@ -122,6 +122,34 @@ broot_dev() {
     unset dev node
 }
 
+# packages include their landlock policies instead of like some generic landlock-policies
+# package, those are really written for like actual program usage and not for build envs
+# so they should be hidden
+#
+# a build runs whatever its template says to anyway so the entire thing gets a policy instead
+# of everything in it individually
+#
+# everything in the buildroot is writable because it's to be discarded anyway but
+# there ideally shouldnt be a way to escape from it or mount anything
+#
+# this landlock shit is kinda annoying but ig thats the point
+broot_landlock() {
+    mkdir -p "${root}/etc/landlock.d"
+    mount -t tmpfs -o mode=0755 tmpfs "${root}/etc/landlock.d" ||
+        die "cannot hide /etc/landlock.d in the build root"
+
+    # the hosts root doesnt exist in the user namespace so when a normal user
+    # invokes a build, musl sees a bpm thats owned by 'nobody' and looks for
+    # .foreign instead, this is kind of a hack on a hack but itll do
+    __policy=.foreign
+    [ -n "$(find -L "$BPM_SELF" -prune -user 0 ! -perm -020 ! -perm -002)" ] && __policy=${BPM_SELF##*/}
+    printf '%s\n' 'rx /' 'rw /' 'unix /' scoped > "${root}/etc/landlock.d/$__policy"
+    unset __policy
+
+    mount -o remount,bind,ro "${root}/etc/landlock.d" ||
+        die "cannot make /etc/landlock.d read only in the build root"
+}
+
 broot_mounts() {
     mkdir -p "${root}/proc" "${root}/sys" "${root}/dev" "${root}/tmp" "${root}/run"
 
@@ -140,10 +168,17 @@ broot_mounts() {
         mount -o remount,bind,ro "${root}/sys" 2>/dev/null || :
     }
 
-    # the build writes its tree and finished archive straight to host storage
-    broot_bind rw "${BPM_CACHE}/build"
-    broot_bind rw "${BPM_CACHE}/dest"
-    broot_bind rw "${BPM_CACHE}/bin"
+    broot_landlock
+
+    # the build will dump its tree on the host storage but it only gets to see its own
+    # the finished package will go to an empty bin and broot_run moves it from there so
+    # a build can't fuck with the archives of other packages
+    rm -rf "$build_dir" "$dest_dir" "$broot_out"
+    mkdir -p "$build_dir" "$dest_dir" "$broot_out" "${root}${BPM_CACHE}/bin"
+    broot_bind rw "$build_dir"
+    broot_bind rw "$dest_dir"
+    mount --bind "$broot_out" "${root}${BPM_CACHE}/bin" ||
+        die "cannot bind $broot_out into the build root"
     broot_bind ro "${BPM_CACHE}/sources"
 
     # bpm, its library and the templates, none of which are packages,
@@ -167,6 +202,23 @@ broot_mounts() {
     unset repo
 }
 
+# this moves the finished package and its db entry to where they need to be
+# the build could have left pretty much whatever in there so only move whats
+# actually expected
+broot_collect() {
+    __ar=${pkg_ar##*/}
+    { [ -f "${broot_out}/${__ar}" ] && [ ! -h "${broot_out}/${__ar}" ] &&
+        [ ! -h "${broot_out}/meta" ] && [ ! -h "${broot_out}/meta/${__ar}" ] &&
+        [ -d "${broot_out}/meta/${__ar}" ]; } || die "$pkg_name: the build left no usable archive"
+
+    mkdir -p "${pkg_ar%/*}/meta"
+    rm -rf "${pkg_ar%/*}/meta/${__ar}"
+    mv -f "${broot_out}/${__ar}" "$pkg_ar"
+    mv -f "${broot_out}/meta/${__ar}" "${pkg_ar%/*}/meta/${__ar}"
+    rm -rf "$broot_out"
+    unset __ar
+}
+
 # broot_run <pkg> <archive>... - assemble the root and then chroot into stage
 # two with a scrubbed env, whatever the callr exported (CPPFLAGS for example)
 # would otherwise get to the build quietly
@@ -175,6 +227,7 @@ broot_run() {
     [ -d "${BPM_BUILDROOT}/base" ] || die "the build root base has not been populated"
     broot_assemble "$pkg_name"
     root=${BPM_BUILDROOT}/${pkg_name}/root
+    broot_out=${BPM_CACHE}/bin/.${pkg_name}
     broot_unpack "$root" "$@"
     broot_mounts
 
@@ -183,7 +236,9 @@ broot_run() {
     env=$(command -v env 2>/dev/null) || env=
     [ -z "$env" ] && {
         warn "env(1) not found, the build inherits the caller's environment"
-        exec "$chroot" "$root" "$BPM_SELF" __build "$pkg_name"
+        "$chroot" "$root" "$BPM_SELF" __build "$pkg_name" || exit $?
+        broot_collect
+        return 0
     }
 
     # every exported BPM_ variable is let through, the compiler flags
@@ -200,5 +255,6 @@ broot_run() {
         eval "set -- \"\$@\" \"$var=\${$var}\""
     done
 
-    exec "$@" "$chroot" "$root" "$BPM_SELF" __build "$pkg_name"
+    "$@" "$chroot" "$root" "$BPM_SELF" __build "$pkg_name" || exit $?
+    broot_collect
 }
