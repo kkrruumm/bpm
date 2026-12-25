@@ -8,7 +8,7 @@
 # originally wanted
 set -eu
 
-BPM_PROGVER=0.12
+BPM_PROGVER=0.13
 
 # the absolute path to bpm, this is needed so bpm can re-exec itself
 # in the sandbox and into root if needed
