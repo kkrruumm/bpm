@@ -165,7 +165,8 @@ self_check() {
         base_missing=$(graph "$BPM_RUN/table" unmet "$BPM_BASEPKGS" c)
         [ -n "$base_missing" ] && {
             BPM_BOOTSTRAP=$self_set
-            warn "the buildroot base hasn't been built yet, building bpm's update against the host"
+            named=bpm # installed deps might need makedepends the host doesnt have
+            warn "the buildroot base hasn't been built yet, updating only bpm against the host"
         }
         unset base_missing
     }
